@@ -88,16 +88,35 @@ def online_pages(keyword, source="online", limit=3):
         raise ValueError("未知开放资料源")
     if source == "wikibooks":
         api = "https://zh.wikibooks.org/w/api.php?"
-        params = dict(action="query",format="json",formatversion=2,generator="search",gsrsearch=keyword,
-                      gsrlimit=limit,gsrnamespace=0,prop="extracts",explaintext=1,exchars=4500,exlimit=limit)
-        result = json.loads(read_web(api+urlencode(params)))
-        if "error" in result:
-            raise ValueError("教材搜索接口不可用")
-        for page in result.get("query",{}).get("pages",[]):
+        def pages(**params):
+            result = json.loads(read_web(api+urlencode(dict(action="query",format="json",formatversion=2,**params))))
+            if "error" in result or "warnings" in result:
+                raise ValueError("维基教科书未能按请求返回教材，请稍后重试。")
+            return result.get("query", {}).get("pages", [])
+
+        hits = sorted(pages(generator="search", gsrsearch=keyword, gsrlimit=limit*5,
+                            gsrnamespace=0), key=lambda p: p.get("index", 0))
+        def priority(p):
+            title = p["title"].casefold()
+            key = keyword.strip().casefold()
+            return (title != key, not title.startswith(key+"/"))
+        ordered = sorted(hits, key=priority)
+        # Visit different books before filling spare slots with sibling pages.
+        seen, first, siblings = set(), [], []
+        for hit in ordered:
+            root = hit["title"].split("/", 1)[0]
+            (siblings if root in seen else first).append(hit)
+            seen.add(root)
+        count = 0
+        for hit in (first + siblings)[:limit*2]:
+            page = next(iter(pages(pageids=int(hit["pageid"]), prop="extracts", explaintext=1)), {})
             text = page.get("extract","")
-            url = f"https://zh.wikibooks.org/?curid={int(page['pageid'])}"
             if text.strip():
-                yield "维基教科书", page["title"], url, text.splitlines()
+                url = f"https://zh.wikibooks.org/?curid={int(hit['pageid'])}"
+                yield "维基教科书", hit["title"], url, text.splitlines()
+                count += 1
+                if count == limit:
+                    break
         return
     python = source == "pydocs"
     root = "https://docs.python.org/zh-cn/3/tutorial/" if python else "https://zh.d2l.ai/"
@@ -139,9 +158,12 @@ def online_course(keyword, source):
         content = "\n".join(p for p in paragraphs if p.strip())
         if not content:
             continue
-        # One chapter per source page; chunk its prose using the local book reader.
-        for i, (_, topic, text, _) in enumerate(book_course.outline("## 正文\n"+content, title), 1):
-            units.append((title,topic,text,[(f"{book} · {title} · {url} · 阅读片段 {i}",text)]))
+        if source == "wikibooks":
+            content = re.sub(r"^(={2,6})[ \t]*(.*?)[ \t]*\1[ \t]*$",
+                             lambda m: "#"*len(m[1])+" "+m[2], content, flags=re.M)
+        for i, (ch, topic, text, _) in enumerate(book_course.outline("## 正文\n"+content, title), 1):
+            chapter = f"{title} · {ch}" if source == "wikibooks" and ch != "正文" else title
+            units.append((chapter,topic,text,[(f"{book} · {title} · {url} · 阅读片段 {i}",text)]))
         if len(units) > 1200:
             raise ValueError("本次课程太大，请缩小检索主题。")
     return units

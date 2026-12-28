@@ -44,12 +44,17 @@ def catalog():
     data = {i: (CHAPTERS[i], card) for i, card in enumerate(CARDS)}
     for row in study.lessons():
         refs = "\n".join(f"[{i}] {s}\n{t}" for i, (s, t) in enumerate(json.loads(row["evidence"]), 1))
-        data[1000 + row["id"]] = (row["chapter"], (row["course"], row["topic"], "", (), None,
+        prompt = row["prompt"] or study.practice_prompt(row["chapter"], row["topic"], row["summary"])
+        data[1000 + row["id"]] = (row["chapter"], (row["course"], row["topic"], prompt, (), None,
                                   row["summary"], row["model"] + ("\n检索依据：\n"+refs if refs else "\n微调生成，未检索教材；请独立核验。")))
     return data
 
 
-MODES = {"quiz": "题目自测", "review": "知识点复习", "model": "模型复习卡", "rag": "教材问答"}
+MODES = {"quiz": "题目自测", "practice": "问答练习", "review": "知识点复习", "model": "模型复习卡", "rag": "教材问答"}
+
+
+def supports(mode, card):
+    return not ((mode == "quiz" and not card[3]) or (mode == "practice" and card[3]))
 
 
 def history_page(params):
@@ -108,10 +113,10 @@ def page(index, mode, result, data):
     for i, (_, c) in data.items():
         first.setdefault(c[0], i)
     ids = [i for i, (_, c) in data.items() if c[0] == course]
-    eligible = [i for i in ids if mode != "quiz" or data[i][1][3]]
+    eligible = [i for i in ids if supports(mode, data[i][1])]
     next_id = eligible[(eligible.index(index)+1) % len(eligible)]
     def link(i):
-        target = "review" if mode == "quiz" and not data[i][1][3] else mode
+        target = mode if supports(mode, data[i][1]) else "review"
         return f'/?q={i}&amp;mode={target}'
     nav = "".join(f'<a href="{link(i)}" aria-current="{str(name == course).lower()}">{escape(name)}</a>'
                   for name, i in first.items())
@@ -121,12 +126,15 @@ def page(index, mode, result, data):
                         for i in ids if data[i][0] == ch)
         outline += f'<details {"open" if ch == chapter else ""}><summary>{escape(ch)}</summary>{links}</details>'
     modes = "".join(f'<a href="/?q={index}&amp;mode={k}" aria-current="{str(k == mode).lower()}">{v}</a>'
-                    for k, v in MODES.items() if k != "quiz" or options)
+                    for k, v in MODES.items() if supports(k, card))
     fields = "".join(f'<label><input type="radio" name="a" value="{i}" required'
                      f'> {escape(text)}</label>'
                      for i, text in enumerate(options))
     if mode == "quiz":
         panel = f"<fieldset><legend>{escape(question)}</legend>{fields}</fieldset><button>核对并记录</button>"
+    elif mode == "practice":
+        panel = (f'<label>{escape(question)}<textarea name="answer" rows="5" style="width:100%" '
+                 'maxlength="1000" required></textarea></label><button>提交并查看参考答案</button>')
     elif mode == "review":
         panel = f'<p class="text">{escape(reason)}</p><details><summary>{"对照例子" if options else "模型与原文依据"}</summary><p class="text">{escape(example)}</p></details><button>标为已复习</button>'
     elif mode == "rag":
@@ -173,12 +181,12 @@ def application(env, respond):
             index = int(params.get("q", ["0"])[0])
             mode = params.get("mode", ["quiz"])[0]
             data = catalog()
-            if index not in data or mode not in MODES or (mode == "quiz" and not data[index][1][3]):
+            if index not in data or mode not in MODES or not supports(mode, data[index][1]):
                 raise ValueError
-            course, topic, _, options, correct, reason, example = data[index][1]
+            course, topic, question, options, correct, reason, example = data[index][1]
             if env["REQUEST_METHOD"] == "POST":
                 length = int(env.get("CONTENT_LENGTH") or 0)
-                if not 0 <= length <= 4096:
+                if not 0 <= length <= (16000 if mode == "practice" else 4096):
                     raise ValueError
                 form = parse_qs(env["wsgi.input"].read(length).decode("ascii"))
                 if mode == "quiz":
@@ -188,6 +196,12 @@ def application(env, respond):
                     answer = f"你的选择：{options[choice]}"
                     verdict = "答对了" if choice == correct else "再看一下这个概念"
                     feedback = f"{verdict}\n正确选项：{options[correct]}\n{reason}\n对照例子：{example}"
+                elif mode == "practice":
+                    answer = form.get("answer", [""])[0].strip()
+                    if not 1 <= len(answer) <= 1000:
+                        raise ValueError
+                    feedback = (f"练习 #{index}：{question}\n参考答案（据本卡内容，不自动判分）：\n{reason}"
+                                f"\n\n请核对：是否说清主要观点？依据是否支持你的表述？\n{example}")
                 elif mode == "review":
                     answer, feedback = "已复习", reason + "\n" + example
                 else:
@@ -213,6 +227,8 @@ def application(env, respond):
                 return [b""]
             result = study.event(int(params["event"][0])) if "event" in params else None
             if result and (result["course"], result["mode"]) != (course, MODES[mode]):
+                raise ValueError
+            if result and mode == "practice" and not result["feedback"].startswith(f"练习 #{index}："):
                 raise ValueError
             body = page(index, mode, result, data)
     except sqlite3.Error:

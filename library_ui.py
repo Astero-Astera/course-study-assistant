@@ -117,7 +117,7 @@ def tabs(params):
 
 def web_form(courses):
     options = "".join(f'<option>{h(c)}</option>' for c in courses)
-    return f"""<article><h2>网络整课建课</h2><p>按科目或主题检索一个开放站点，读取最多六个匹配页面。每页作为一章，正文自动分成知识点，保留网址。无需大模型。</p>
+    return f"""<article><h2>网络整课建课</h2><p>按主题读取最多六个匹配页面。维基教科书按页面和正文标题分章，其他来源按页面分章。每个知识点附一道问答练习并保留网址，无需大模型。</p>
 <form method="post" action="/library?web=1">
 <label>课程目标<select name="course_kind" onchange="const f=this.form,n=this.value==='new'; for(const [e,v] of [[f.course,n],[f.existing,!n]]){{e.disabled=!v;e.required=v;e.parentElement.hidden=!v}}">
 <option value="new">创建新课程</option><option value="existing">补充已有课程</option></select></label>

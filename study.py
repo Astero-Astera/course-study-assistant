@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 from urllib.request import Request, urlopen
@@ -25,7 +26,18 @@ def connect():
          evidence TEXT, summary TEXT, model TEXT)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS lora_previews
         (lesson_id INTEGER PRIMARY KEY, summary TEXT NOT NULL, model TEXT NOT NULL)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS practice_questions
+        (lesson_id INTEGER PRIMARY KEY, prompt TEXT NOT NULL)""")
     return conn
+
+
+def practice_prompt(chapter, topic, text):
+    definition = re.match(r"([\w·（）() ]{2,18}?)(?:是指|指的是|指|是)(?=[^\n。]{4})", text.strip())
+    if definition:
+        return f"什么是“{definition[1].strip()}”？请用自己的话解释。"
+    if topic and topic not in text[:len(topic)+2]:
+        return f"关于“{topic}”，本节提出了什么要点？请结合一处材料说明。"
+    return f"在“{chapter}”中，以“{topic[:18]}”开头的片段说明了什么？请概括并给出一条依据。"
 
 
 def record(course, topic, mode, answer, feedback):
@@ -66,6 +78,7 @@ def remove_course(course, chapter=None, number=None):
             values.append(value)
     with closing(connect()) as conn, conn:
         conn.execute(f"DELETE FROM lora_previews WHERE lesson_id IN (SELECT id FROM lessons WHERE {where})", values)
+        conn.execute(f"DELETE FROM practice_questions WHERE lesson_id IN (SELECT id FROM lessons WHERE {where})", values)
         # Keep empty id slots: a stale draft link must never refer to a newly created lesson.
         conn.execute(f"""UPDATE lessons SET course='', chapter='', topic='', evidence='[]',
                      summary=NULL, model=NULL WHERE {where}""", values)
@@ -85,6 +98,8 @@ def save_book(course, units, *, append=False, online=False):
                                (course,chapter,topic,json.dumps(evidence,ensure_ascii=False),text,
                                 "在线开放资源 · 原文阅读卡" if online else "本机整书分章 · 原文阅读卡"))
             first = first or row.lastrowid
+            conn.execute("INSERT INTO practice_questions VALUES(?,?)",
+                         (row.lastrowid, practice_prompt(chapter, topic, text)))
             existing.add(text)
         return first
 
@@ -104,13 +119,18 @@ def preview(number):
 
 def lessons():
     with closing(connect()) as conn:
-        return conn.execute("SELECT * FROM lessons WHERE summary IS NOT NULL ORDER BY id").fetchall()
+        return conn.execute("""SELECT lessons.*, prompt FROM lessons LEFT JOIN practice_questions
+                            ON lesson_id=id WHERE summary IS NOT NULL ORDER BY id""").fetchall()
 
 
 def publish(number, summary, model):
     with closing(connect()) as conn, conn:
-        conn.execute("UPDATE lessons SET summary=?,model=? WHERE id=? AND summary IS NULL",
-                     (summary, model, number))
+        updated = conn.execute("UPDATE lessons SET summary=?,model=? WHERE id=? AND summary IS NULL AND course<>''",
+                               (summary, model, number))
+        if updated.rowcount:
+            chapter, topic = conn.execute("SELECT chapter,topic FROM lessons WHERE id=?", (number,)).fetchone()
+            conn.execute("INSERT INTO practice_questions VALUES(?,?)",
+                         (number, practice_prompt(chapter, topic, summary)))
 
 
 def event(number):
