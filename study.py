@@ -71,15 +71,21 @@ def remove_course(course, chapter=None, number=None):
                      summary=NULL, model=NULL WHERE {where}""", values)
 
 
-def save_book(course, units):
+def save_book(course, units, *, append=False, online=False):
     with closing(connect()) as conn, conn:
-        if conn.execute("SELECT 1 FROM lessons WHERE course=? AND summary IS NOT NULL", (course,)).fetchone():
+        conn.execute("BEGIN IMMEDIATE")
+        existing = {r[0] for r in conn.execute("SELECT summary FROM lessons WHERE course=? AND summary IS NOT NULL", (course,))}
+        if existing and not append:
             raise ValueError("课程已存在。请使用新名称，避免重复导入。")
         first = None
         for chapter, topic, text, evidence in units:
+            if append and text in existing:
+                continue
             row = conn.execute("INSERT INTO lessons(course,chapter,topic,evidence,summary,model) VALUES(?,?,?,?,?,?)",
-                               (course,chapter,topic,json.dumps(evidence,ensure_ascii=False),text,"本机整书分章 · 原文阅读卡"))
+                               (course,chapter,topic,json.dumps(evidence,ensure_ascii=False),text,
+                                "在线开放资源 · 原文阅读卡" if online else "本机整书分章 · 原文阅读卡"))
             first = first or row.lastrowid
+            existing.add(text)
         return first
 
 

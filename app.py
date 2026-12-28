@@ -74,7 +74,12 @@ def history_page(params):
                   + filters + (items or "<article>当前筛选下没有记录。</article>"))
 
 
-def layout(title, content):
+def layout(title, content, active=None):
+    active = active or {"资料建课":"/library","学习历史":"/history"}.get(title,"/")
+    links = []
+    for url, label in (("/","学习台"),("/library","资料建课"),("/history","学习历史")):
+        current = ' aria-current="page"' if active == url else ""
+        links.append(f'<a href="{url}"{current}>{label}</a>')
     return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>{title} · 课程学习助手</title>
 <style>*{{box-sizing:border-box}}body{{margin:0;background:#f2f4ed;color:#18352f;font:17px/1.65 system-ui,sans-serif}}
@@ -91,8 +96,9 @@ aside a{{display:block;padding:5px}}a[aria-current=true]{{font-weight:bold}}.top
 input:not([type=radio]),select{{display:block;width:100%;font:inherit;padding:8px;border:1px solid #9caea3;border-radius:6px;background:white}}
 .text,mjx-container[display=true]{{overflow-x:auto}}button:focus-visible,a:focus-visible{{outline:3px solid #bc7a24}}@media(max-width:700px){{.desk{{grid-template-columns:1fr}}main{{padding:12px}}}}</style>
 <style>.help{{position:relative;display:inline-block;color:#185949;font-weight:bold;cursor:help}}.help span{{display:none;position:absolute;left:0;bottom:100%;min-width:12em;max-width:18em;padding:8px;background:#193a37;color:white;border-radius:6px;z-index:3;font-size:.85em;font-weight:normal}}.help:hover span,.help:focus span{{display:block}}</style>
+<style>nav a[aria-current=page]{{background:#195745;color:white;font-weight:700;border-color:#195745;box-shadow:inset 0 -4px #e1aa59}}nav a:focus-visible{{outline:3px solid #bc7a24;outline-offset:2px}}[hidden]{{display:none!important}}</style>
 <main><header><small>课程学习助手 / 个人工作区</small><h1>{title}</h1></header>
-<nav class="top" aria-label="主导航"><a href="/">学习台</a><a href="/library">资料建课</a><a href="/history">学习历史</a></nav>{content}</main></html>"""
+<nav class="top" aria-label="主导航">{''.join(links)}</nav>{content}</main></html>"""
 
 
 def page(index, mode, result, data):
@@ -213,7 +219,8 @@ def application(env, respond):
         status, body = "503 Service Unavailable", "学习记录暂时不可读写，请检查磁盘空间和 private 目录权限。"
     except (ValueError, UnicodeError) as exc:
         detail = str(exc) if env["PATH_INFO"] == "/library" and not isinstance(exc, UnicodeError) else ""
-        status, body = "400 Bad Request", layout("输入无效", f'<p>{escape(detail or "请检查题号、选项或文件编码。")}</p>')
+        panel = library_ui.tabs(params) if env["PATH_INFO"] == "/library" else ""
+        status, body = "400 Bad Request", layout("输入无效", panel+f'<p>{escape(detail or "请检查题号、选项或文件编码。")}</p>', env["PATH_INFO"])
     data = body.encode("utf-8")
     respond(status, [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data)))])
     return [data]

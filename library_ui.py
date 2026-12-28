@@ -106,18 +106,64 @@ def form(courses, protected=()):
  }} }}</script>"""
 
 
+def tabs(params):
+    active = "web" if "web" in params else "whole" if "whole" in params else "single"
+    links = []
+    for key, url, label in (("single","/library","生成单个知识点"),("whole","/library?whole=1","本地整书建课"),("web","/library?web=1","网络整课建课")):
+        current = ' aria-current="page"' if key == active else ""
+        links.append(f'<a href="{url}"{current}>{label}</a>')
+    return '<nav aria-label="建课范围">' + "".join(links) + '</nav>'
+
+
+def web_form(courses):
+    options = "".join(f'<option>{h(c)}</option>' for c in courses)
+    return f"""<article><h2>网络整课建课</h2><p>按科目或主题检索一个开放站点，读取最多六个匹配页面。每页作为一章，正文自动分成知识点，保留网址。无需大模型。</p>
+<form method="post" action="/library?web=1">
+<label>课程目标<select name="course_kind" onchange="const f=this.form,n=this.value==='new'; for(const [e,v] of [[f.course,n],[f.existing,!n]]){{e.disabled=!v;e.required=v;e.parentElement.hidden=!v}}">
+<option value="new">创建新课程</option><option value="existing">补充已有课程</option></select></label>
+<label>新课程名<input name="course" maxlength="60" required></label>
+<label hidden>已有课程<select name="existing" disabled><option value="">请选择</option>{options}</select></label>
+<label>检索主题<input name="keyword" required maxlength="80" placeholder="例如：Python、线性回归、经济学"></label>
+<label>开放资源<select name="source"><option value="pydocs">Python 官方中文教程</option><option value="online">动手学深度学习</option><option value="wikibooks">中文维基教科书</option></select></label>
+<small>补充时保留已有章节和历史，跳过正文完全相同的阅读卡。课程覆盖范围取决于检索结果，不等同于完整教学大纲。</small>
+<p><button name="action" value="web-course">检索并加入课程</button></p></form></article>"""
+
+
 def service(env, params, courses, protected=()):
+    status, panel, location = _service(env, params, courses, protected)
+    return status, tabs(params) + panel if not location else panel, location
+
+
+def _service(env, params, courses, protected=()):
     if env["REQUEST_METHOD"] == "GET" and "draft" not in params:
         notice = "<p role='status'>课程内容已删除，学习历史已保留。</p>" if "deleted" in params else ""
-        tabs = '<nav aria-label="建课范围"><a href="/library">生成单个知识点</a><a href="/library?whole=1">整本书生成课程</a></nav>'
         whole = f"""<article><h2>整本书生成课程 {info("识别章节和小节标题，保留原文。无标题时按正文顺序划分阅读单元；不调用模型。")}</h2>
 <form method="post" enctype="multipart/form-data"><label>新课程名称<input name="course" maxlength="60" required></label>
 <label>本地授权课本<input type="file" name="upload" accept=".txt,.md,.docx,.pdf,.djvu,.djv" required></label>
 <p>一次导入完整可提取正文并发布。章节与知识点自动划分，不生成未核验的习题；同名课程不会被覆盖。</p>
 <button name="action" value="book">一键分章并建立课程</button></form></article>"""
-        return "200 OK", tabs + GUIDE + notice + (whole if "whole" in params else form(courses, protected)), None
+        return "200 OK", GUIDE + notice + (web_form(courses) if "web" in params else whole if "whole" in params else form(courses, protected)), None
     if env["REQUEST_METHOD"] == "POST" and "draft" not in params:
         fields = form_data(env)
+        if fields.get("action") == "web-course":
+            kind = fields.get("course_kind")
+            append = kind == "existing"
+            course = fields.get("existing" if append else "course","").strip()
+            keyword, source = fields.get("keyword","").strip(), fields.get("source","")
+            if kind not in {"existing","new"} or not 0 < len(course) <= 60 or (course in courses) != append:
+                raise ValueError("请选有效的已有课程，或使用未占用的新课程名。")
+            if not 0 < len(keyword) <= 80 or source not in {"online","wikibooks","pydocs"}:
+                raise ValueError("请填写检索主题，并选择支持的开放资料来源。")
+            try:
+                units = materials.online_course(keyword, source)
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+                return "503 Service Unavailable", "<article>资料读取未完成，本次没有写入。请更换主题或来源后重试。</article>"+web_form(courses), None
+            if not units:
+                return "200 OK", "<p role='status'>没有匹配的页面；未创建或修改课程。</p>"+web_form(courses), None
+            first = study.save_book(course,units,append=append,online=True)
+            if not first:
+                return "200 OK", "<p role='status'>检索内容已在该课程中，没有重复添加。</p>"+web_form(courses), None
+            return "303 See Other","",f"/?q={1000+first}&mode=review"
         if fields.get("action") == "book":
             course = fields.get("course","").strip()
             if not 0 < len(course) <= 60 or course in courses or not fields.get("filename"):

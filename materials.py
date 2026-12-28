@@ -2,10 +2,12 @@
 from collections import Counter
 from html.parser import HTMLParser
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
 from urllib.parse import urlencode
+from urllib.request import getproxies
 import study
 
 PRIVATE = Path(__file__).resolve().parent / "private"
@@ -47,7 +49,11 @@ class Chapter(HTMLParser):
 
 
 def read_web(url):
-    return subprocess.check_output(["curl", "-fsS", "--max-time", "15", "--max-filesize", "5000000", url], timeout=18).decode("utf-8")
+    env = os.environ.copy()
+    proxy = getproxies().get("https")
+    if proxy:
+        env.setdefault("HTTPS_PROXY", proxy)
+    return subprocess.check_output(["curl", "-fsS", "--max-time", "15", "--max-filesize", "5000000", url], env=env, timeout=18).decode("utf-8")
 
 
 class Directory(HTMLParser):
@@ -76,21 +82,23 @@ class Directory(HTMLParser):
             self.path = ""
 
 
-def online_evidence(keyword, topic, source="online"):
+def online_pages(keyword, source="online", limit=3):
+    """Yield one (book, chapter, URL, paragraphs) tuple per matched page."""
+    if source not in {"online","wikibooks","pydocs"}:
+        raise ValueError("未知开放资料源")
     if source == "wikibooks":
         api = "https://zh.wikibooks.org/w/api.php?"
         params = dict(action="query",format="json",formatversion=2,generator="search",gsrsearch=keyword,
-                      gsrlimit=3,gsrnamespace=0,prop="extracts",explaintext=1,exchars=4500,exlimit=3)
+                      gsrlimit=limit,gsrnamespace=0,prop="extracts",explaintext=1,exchars=4500,exlimit=limit)
         result = json.loads(read_web(api+urlencode(params)))
         if "error" in result:
             raise ValueError("教材搜索接口不可用")
-        passages = []
         for page in result.get("query",{}).get("pages",[]):
             text = page.get("extract","")
             url = f"https://zh.wikibooks.org/?curid={int(page['pageid'])}"
-            passages.extend((f"维基教科书 · {page['title']} · {url} · 字符 {j+1}", text[j:j+800])
-                            for j in range(0,len(text),800))
-        return rank(passages, topic)
+            if text.strip():
+                yield "维基教科书", page["title"], url, text.splitlines()
+        return
     python = source == "pydocs"
     root = "https://docs.python.org/zh-cn/3/tutorial/" if python else "https://zh.d2l.ai/"
     book = "Python 官方教程" if python else "动手学深度学习"
@@ -102,21 +110,41 @@ def online_evidence(keyword, topic, source="online"):
         path, title = item
         return (keyword.casefold() in title.casefold(), len(terms(keyword) & terms(title+" "+path)))
     matches = sorted(parser.links.items(), key=score, reverse=True)
-    passages = []
     seen = set()
     for path, title in matches:
-        if not any(score((path, title))):
+        if not any(score((path, title))) and keyword.casefold() not in book.casefold():
             break
         url = root + path.split("#")[0]
-        if url in seen:
+        if url in seen or path.split("#")[0].endswith("index.html"):
             continue
         seen.add(url)
-        for i, text in enumerate(fetch(url), 1):
+        yield book, parser.links.get(path.split("#")[0], title), url, fetch(url)
+        if len(seen) == limit:
+            break
+
+
+def online_evidence(keyword, topic, source="online"):
+    passages = []
+    for book, title, url, paragraphs in online_pages(keyword, source):
+        for i, text in enumerate(paragraphs, 1):
             for j in range(0, len(text), 800):
                 passages.append((f"《{book}》· {title} · {url} · 段 {i} · 字符 {j+1}", text[j:j+800]))
-        if len(seen) == 3:
-            break
     return rank(passages, topic)
+
+
+def online_course(keyword, source):
+    import book_course
+    units = []
+    for book, title, url, paragraphs in online_pages(keyword, source, limit=6):
+        content = "\n".join(p for p in paragraphs if p.strip())
+        if not content:
+            continue
+        # One chapter per source page; chunk its prose using the local book reader.
+        for i, (_, topic, text, _) in enumerate(book_course.outline("## 正文\n"+content, title), 1):
+            units.append((title,topic,text,[(f"{book} · {title} · {url} · 阅读片段 {i}",text)]))
+        if len(units) > 1200:
+            raise ValueError("本次课程太大，请缩小检索主题。")
+    return units
 
 
 def fetch(url):
