@@ -12,15 +12,20 @@ from urllib.parse import parse_qs
 
 import materials
 import study
+import local_tools
 
 
 def book_text(filename, raw):
+    if filename.lower().endswith((".pdf", ".djvu", ".djv")):
+        if len(raw) > local_tools.LIMIT:
+            raise ValueError("PDF / DjVu 单个文件上限为 16 MB。")
+        return local_tools.document_text(".pdf" if filename.lower().endswith(".pdf") else ".djvu", raw)
     if len(raw) > 2_000_000:
         raise ValueError("单个文件上限为 2 MB。")
     if filename.lower().endswith((".txt", ".md")):
         return raw.decode("utf-8-sig")
     if not filename.lower().endswith(".docx"):
-        raise ValueError("请选择 TXT、Markdown 或 DOCX。")
+        raise ValueError("请选择 TXT、Markdown、DOCX、PDF 或 DjVu。")
     try:
         with zipfile.ZipFile(io.BytesIO(raw)) as archive:
             info = archive.getinfo("word/document.xml")
@@ -39,12 +44,12 @@ def book_text(filename, raw):
 
 def form_data(env):
     length = int(env.get("CONTENT_LENGTH") or 0)
-    if not 0 < length <= 2_100_000:
-        raise ValueError("请选择不超过 2 MB 的资料。")
+    if not 0 < length <= local_tools.LIMIT + 100_000:
+        raise ValueError("上传内容过大，请按章节拆分。")
     body = env["wsgi.input"].read(length)
     content_type = env.get("CONTENT_TYPE", "")
     if not content_type.startswith("multipart/form-data"):
-        return {k: v[0] for k, v in parse_qs(body.decode("ascii")).items()}
+        return {k: v[0] for k, v in parse_qs(body.decode("ascii"), keep_blank_values=True).items()}
     msg = BytesParser(policy=policy.default).parsebytes(
         b"Content-Type: " + content_type.encode("ascii") + b"\r\n\r\n" + body)
     fields = {}
@@ -54,7 +59,7 @@ def form_data(env):
         if name == "upload" and part.get_filename():
             filename = re.split(r"[/\\]", part.get_filename())[-1]
             fields.update(filename=filename, text=book_text(filename, raw))
-        elif name in {"course", "chapter", "topic", "source", "confirm"}:
+        elif name in {"course", "chapter", "topic", "source", "confirm", "edited"}:
             fields[name] = raw.decode("utf-8").strip()
     return fields
 
@@ -64,16 +69,18 @@ def form(courses):
     sources = "".join(f'<option value="{k}">{h(title)}</option>'
                       for k, (title, _) in materials.SOURCES.items())
     return f"""<article><small>资料 → 证据 → 知识点</small><h2>从资料创建学习内容</h2>
-<p>选择已有课程名称即可补充内容；输入新名称即可建课。先查看命中的原文，再决定是否调用本机模型。</p>
+<p>选择已有课程名称即可补充内容；输入新名称即可建课。RAG 先核对原文，LoRA 则先预览训练后模型生成的课程卡。</p>
 <form method="post" enctype="multipart/form-data">
 <label>课程名称<input name="course" list="courses" maxlength="60" required placeholder="已有课程或新课程"></label>
 <datalist id="courses">{options}</datalist>
 <label>章节<input name="chapter" maxlength="80" required placeholder="例如：第二章 向量"></label>
 <label>知识点 / 检索词<input name="topic" maxlength="120" required placeholder="例如：点积"></label>
-<label>资料来源<select name="source"><option value="local">本地文件</option>{sources}</select></label>
-<label>本地课本或笔记<input type="file" name="upload" accept=".txt,.md,.docx"></label>
-<small>网络选项来自《动手学深度学习》开放课本目录，在线读取并检索所选章节。支持 UTF-8 文本、Markdown、DOCX 正文，最多 2 MB，不上传至云端。<br>请选择本人笔记或获授权使用的资料。</small>
-<p><button>检索并预览原文</button></p></form></article>"""
+<label>建课方式与资料<select name="source" onchange="this.form.upload.disabled=this.value!=='local'"><option value="local">RAG · 本地文件</option>{sources}
+<option value="lora">LoRA · 已微调的课程模型（无需文件）</option></select></label>
+<label>本地课本或笔记<input type="file" name="upload" accept=".txt,.md,.docx,.pdf,.djvu,.djv"></label>
+<small>TXT、Markdown、DOCX 上限 2 MB；PDF、DjVu 上限 16 MB，须有文本层。在线章节来自《动手学深度学习》。仅使用授权资料。
+<br>LoRA 路径根据课程名和知识点生成，不读取附件、不做检索，不代表有教材原文支持。</small>
+<p><button>准备预览</button></p></form></article>"""
 
 
 def service(env, params, courses):
@@ -85,6 +92,15 @@ def service(env, params, courses):
         if not (0 < len(course) <= 60 and 0 < len(chapter) <= 80 and 0 < len(topic) <= 120):
             raise ValueError("请填写课程、章节和知识点名称。")
         key = fields.get("source", "")
+        if key == "lora":
+            if fields.get("filename"):
+                raise ValueError("微调建课不需要附件，请移除文件或使用 RAG。")
+            try:
+                summary, model = local_tools.generate_lora(course, topic)
+            except ValueError as exc:
+                return "503 Service Unavailable", f"<article>{h(str(exc))}</article>", None
+            number = study.lora_draft(course, chapter, topic, summary, model)
+            return "303 See Other", "", f"/library?draft={number}"
         if key == "local":
             if not fields.get("filename"):
                 raise ValueError("请先选择本地课本文件。")
@@ -113,9 +129,23 @@ def service(env, params, courses):
     evidence = json.loads(row["evidence"])
     if row["summary"] is not None:
         return "303 See Other", "", f"/?q={1000+number}&mode=review"
+    tuned = study.preview(number)
+    if tuned and env["REQUEST_METHOD"] == "GET":
+        return "200 OK", (f'<article><small>{h(row["course"])} / {h(row["chapter"])} · {h(tuned["model"])}</small>'
+                          f'<h2>{h(row["topic"])}</h2><p>生成草稿，无检索来源；请核对概念与例子。</p>'
+                          f'<div class="text">{h(tuned["summary"])}</div><form method="post">'
+                          f'<label>核验后的课程正文（可修改）<textarea name="edited" rows="9" maxlength="8000" required style="width:100%">{h(tuned["summary"])}</textarea></label>'
+                          '<button name="confirm" value="yes">确认并加入课程</button></form></article>'), None
     if env["REQUEST_METHOD"] == "POST":
-        if form_data(env).get("confirm") != "yes":
+        fields = form_data(env)
+        if fields.get("confirm") != "yes":
             raise ValueError("请先确认资料。")
+        if tuned:
+            final = fields.get("edited", tuned["summary"]).replace("\r\n", "\n").strip()
+            if not 0 < len(final) <= 8000:
+                raise ValueError("课程正文不能为空或超过 8000 字。")
+            study.publish(number, final, tuned["model"] + (" · 人工修订" if final != tuned["summary"] else ""))
+            return "303 See Other", "", f"/?q={1000+number}&mode=review"
         try:
             summary, model = study.generate(row["course"], "围绕“"+row["topic"]+"”讲解定义、要点和一个例子", evidence)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

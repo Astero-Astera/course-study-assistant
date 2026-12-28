@@ -44,7 +44,7 @@ def catalog():
     for row in study.lessons():
         refs = "\n".join(f"[{i}] {s}\n{t}" for i, (s, t) in enumerate(json.loads(row["evidence"]), 1))
         data[1000 + row["id"]] = (row["chapter"], (row["course"], row["topic"], "", (), None,
-                                  row["summary"], f'{row["model"]}\n检索依据：\n{refs}'))
+                                  row["summary"], row["model"] + ("\n检索依据：\n"+refs if refs else "\n微调生成，未检索教材；请独立核验。")))
     return data
 
 

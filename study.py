@@ -21,6 +21,8 @@ def connect():
     conn.execute("""CREATE TABLE IF NOT EXISTS lessons
         (id INTEGER PRIMARY KEY, course TEXT, chapter TEXT, topic TEXT,
          evidence TEXT, summary TEXT, model TEXT)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS lora_previews
+        (lesson_id INTEGER PRIMARY KEY, summary TEXT NOT NULL, model TEXT NOT NULL)""")
     return conn
 
 
@@ -51,6 +53,19 @@ def draft(course, chapter, topic, evidence):
 def lesson(number):
     with closing(connect()) as conn:
         return conn.execute("SELECT * FROM lessons WHERE id=?", (number,)).fetchone()
+
+
+def lora_draft(course, chapter, topic, summary, model):
+    with closing(connect()) as conn, conn:
+        number = conn.execute("INSERT INTO lessons(course,chapter,topic,evidence) VALUES(?,?,?,'[]')",
+                              (course, chapter, topic)).lastrowid
+        conn.execute("INSERT INTO lora_previews VALUES(?,?,?)", (number, summary, model))
+        return number
+
+
+def preview(number):
+    with closing(connect()) as conn:
+        return conn.execute("SELECT * FROM lora_previews WHERE lesson_id=?", (number,)).fetchone()
 
 
 def lessons():
