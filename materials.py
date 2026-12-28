@@ -5,11 +5,17 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import study
 
 PRIVATE = Path(__file__).resolve().parent / "private"
 URL = "https://zh.d2l.ai/chapter_preliminaries/linear-algebra.html"
 BOOK = "Zhang、Lipton、Li、Smola：《动手学深度学习》中文版，线性代数"
 FOLDERS = {"线性代数": "algebra", "机器学习": "ml", "Python 程序设计": "python"}
+SOURCES = {
+    "algebra": ("线性代数：标量、向量与矩阵", URL),
+    "calculus": ("微积分：导数与梯度", URL.replace("linear-algebra", "calculus")),
+    "probability": ("概率与统计：随机变量", URL.replace("linear-algebra", "probability")),
+}
 
 
 class Chapter(HTMLParser):
@@ -39,25 +45,35 @@ class Chapter(HTMLParser):
             self.main = self.in_p = False
 
 
-def sync():
+def fetch(url):
     # curl.exe uses Windows' network stack. No URL is accepted from the browser.
-    data = subprocess.check_output(["curl", "-fsSL", "--max-time", "35", URL], timeout=40)
+    data = subprocess.check_output(["curl", "-fsSL", "--max-time", "35", "--max-filesize", "5000000", url], timeout=40)
     parser = Chapter()
     parser.feed(data.decode("utf-8"))
     if not parser.paragraphs:
         raise ValueError("未找到正文段落，保留原索引")
+    return parser.paragraphs
+
+
+def sync():
+    paragraphs = fetch(URL)
     PRIVATE.mkdir(exist_ok=True)
     tmp = PRIVATE / "d2l.tmp"
-    tmp.write_text(json.dumps(parser.paragraphs, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(paragraphs, ensure_ascii=False), encoding="utf-8")
     tmp.replace(PRIVATE / "d2l.json")
-    return len(parser.paragraphs)
+    return len(paragraphs)
 
 
 def chunks(course):
+    for row in study.lessons():
+        if row["course"] == course:
+            yield from json.loads(row["evidence"])
     cache = PRIVATE / "d2l.json"
     if course == "线性代数" and cache.is_file():
         for i, text in enumerate(json.loads(cache.read_text(encoding="utf-8")), 1):
             yield f"{BOOK} · 段落 {i} · {URL}", text
+    if course not in FOLDERS:
+        return
     for path in sorted((PRIVATE / "notes" / FOLDERS[course]).glob("*.txt")):
         if path.is_symlink() or path.stat().st_size > 2_000_000:
             continue
@@ -72,13 +88,18 @@ def terms(text):
         [word] if word.isascii() else [word[i:i + 2] for i in range(len(word) - 1)])}
 
 
-def retrieve(course, query):
+def rank(passages, query):
     query_terms = terms(query)
-    docs = [(source, text, terms(text)) for source, text in chunks(course)]
+    docs = [(source, text, terms(text)) for source, text in dict.fromkeys(map(tuple, passages))]
     counts = Counter(t for _, _, tokens in docs for t in tokens)
     scored = [(sum(1 / counts[t] for t in query_terms & tokens), source, text)
               for source, text, tokens in docs if query_terms & tokens]
-    return [(source, text[:1000]) for _, source, text in sorted(scored, reverse=True)[:3]]
+    # Equal scores retain the source's reading order, not the label's lexical order.
+    return [(source, text[:1000]) for _, source, text in sorted(scored, key=lambda r: -r[0])[:3]]
+
+
+def retrieve(course, query):
+    return rank(chunks(course), query)
 
 
 if __name__ == "__main__":

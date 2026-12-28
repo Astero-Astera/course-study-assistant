@@ -1,6 +1,9 @@
 import io
 import unittest
 import tempfile
+import zipfile
+from email.message import EmailMessage
+from email import policy
 from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -9,6 +12,7 @@ from wsgiref.util import setup_testing_defaults
 from app import CARDS, application
 import study
 import materials
+import library_ui
 
 
 def request(query="", answer=None, path="/"):
@@ -68,6 +72,50 @@ class PracticeTests(unittest.TestCase):
 
     def test_no_explanation_before_attempt(self):
         self.assertNotIn("正确选项：", request()[1])
+
+    def test_skip_does_not_write_history(self):
+        self.assertIn('href="/?q=3&amp;mode=quiz">跳过', request()[1])
+        self.assertIn("点积与正交", request("q=3")[1])
+        self.assertFalse(study.recent())
+
+    def test_history_filtered_before_limit(self):
+        study.record("一", "可见主题", "知识点复习", "", "")
+        for _ in range(31):
+            study.record("二", "隐藏主题", "题目自测", "", "")
+        _, page = request(urlencode({"course":"一","mode":"知识点复习"}), path="/history")
+        self.assertIn("可见主题", page)
+        self.assertNotIn("隐藏主题", page)
+
+    def test_word_body(self):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>点积</w:t></w:r></w:p></w:document>')
+        self.assertEqual(library_ui.book_text("书.docx", buf.getvalue()), "点积")
+        with self.assertRaises(ValueError):
+            library_ui.book_text("损坏.docx", b"not a document")
+
+    def test_local_import_preview_and_publish(self):
+        msg = EmailMessage(policy=policy.HTTP)
+        msg.set_type("multipart/form-data")
+        for name,value in {"course":"新课程","chapter":"第一章","topic":"点积","source":"local","upload":"点积是对应分量乘积之和。"}.items():
+            part = EmailMessage()
+            part.set_content(value, charset="utf-8")
+            part.add_header("Content-Disposition","form-data",name=name, **({"filename":"sample.txt"} if name=="upload" else {}))
+            msg.attach(part)
+        raw = msg.as_bytes().split(b"\r\n\r\n",1)[1]
+        env = dict(REQUEST_METHOD="POST", CONTENT_LENGTH=str(len(raw)), CONTENT_TYPE=str(msg["Content-Type"]))
+        env["wsgi.input"] = io.BytesIO(raw)
+        status, _, location = library_ui.service(env, {}, [])
+        self.assertEqual((status, location), ("303 See Other","/library?draft=1"))
+        self.assertFalse(study.lessons())
+        _, preview = request("draft=1", path="/library")
+        self.assertIn("sample.txt", preview)
+        with patch.object(study, "generate", return_value=("测试卡片", "测试模型")) as model:
+            _, html = request("draft=1", b"confirm=yes", path="/library")
+            self.assertIn("测试卡片", html)
+            request("draft=1", b"confirm=yes", path="/library")
+            model.assert_called_once()
+        self.assertIn("sample.txt", materials.retrieve("新课程","点积")[0][0])
 
     def test_each_choice(self):
         for i, card in enumerate(CARDS):

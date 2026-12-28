@@ -1,19 +1,23 @@
 """Local, dependency-free practice module. Run with: python app.py"""
 
 from html import escape
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
+from pathlib import Path
+import json
+import os
 from wsgiref.simple_server import make_server
 import sqlite3
 import study
 from materials import retrieve
+import library_ui
 
 
 # AI-authored teaching examples, not a held-out evaluation set.
 CARDS = (
-    ("线性代数", "秩与解的唯一性", "对实矩阵 A（m 行 n 列），Ax=b 已知有解。什么条件保证解唯一？",
-     ("A 的秩等于 m", "A 的秩等于 n", "b 不是零向量"), 1,
-     "任意两解之差属于 A 的零空间。有解时，唯一性等价于零空间只有零向量，即 A 满列秩。",
-     "取 A=[1 0]、b=1：A 满行秩，但第二个未知数仍可任取。"),
+    ("线性代数", "秩与解的唯一性", r"对实矩阵 \(A\in\mathbb{R}^{m\times n}\)，已知 \(Ax=b\) 有解。什么条件保证解唯一？",
+     (r"\(\operatorname{rank}(A)=m\)", r"\(\operatorname{rank}(A)=n\)", r"\(b\ne 0\)"), 1,
+     r"任意两解之差属于 \(A\) 的零空间。有解时，唯一性等价于 \(\ker(A)=\{0\}\)，即矩阵满列秩。",
+     r"取 \(A=\begin{bmatrix}1&0\end{bmatrix}\)、\(b=1\)：矩阵满行秩，但第二个未知数仍可任取。"),
     ("机器学习", "验证集与数据泄漏", "做五折交叉验证时，标准化所用的均值和方差应从哪里估计？",
      ("全部样本", "每折的验证部分", "每折的训练部分"), 2,
      "每折只用训练部分拟合变换，然后用同一变换处理该折验证部分。",
@@ -22,18 +26,51 @@ CARDS = (
      ("[1, 2]", "[1]", "[2]"), 0,
      "赋值让两个名称指向同一个列表；append 修改列表本身，而不是创建新列表。",
      "改成 b=a.copy() 再追加，此时修改的是另一个列表。"),
+    ("线性代数", "点积与正交", r"两个非零实向量 \(u,v\) 正交时，哪个关系成立？",
+     (r"\(u^\top v=0\)", r"\(u=v\)", r"\(\|u\|=\|v\|\)"), 0,
+     r"实向量正交等价于 \(u^\top v=\sum_i u_i v_i=0\)。", r"例如 \((1,0)\) 与 \((0,2)\) 正交，但长度不同。"),
+    ("机器学习", "留出测试集", "模型选择结束后，用哪部分数据估计泛化表现？",
+     ("训练集", "未参与选择的测试集", "反复调参用的验证集"), 1,
+     "测试集不参与模型选择，才能提供独立的评估。", "反复查看测试集并据此改模型，相当于把它变成验证集。"),
+    ("Python 程序设计", "浅拷贝", "列表中包含另一个列表。浅拷贝外层后，哪个说法正确？",
+     ("内层也被复制", "内层仍被共享", "两个外层是同一对象"), 1,
+     "浅拷贝创建新的外层容器，但保留对元素的引用。", "向共享的内层列表追加元素，在两个外层中都可见。"),
 )
+CHAPTERS = ("线性方程组", "模型评估", "对象与引用", "向量与内积", "模型评估", "对象与引用")
+
+
+def catalog():
+    data = {i: (CHAPTERS[i], card) for i, card in enumerate(CARDS)}
+    for row in study.lessons():
+        refs = "\n".join(f"[{i}] {s}\n{t}" for i, (s, t) in enumerate(json.loads(row["evidence"]), 1))
+        data[1000 + row["id"]] = (row["chapter"], (row["course"], row["topic"], "", (), None,
+                                  row["summary"], f'{row["model"]}\n检索依据：\n{refs}'))
+    return data
 
 
 MODES = {"quiz": "题目自测", "review": "知识点复习", "model": "模型复习卡", "rag": "教材问答"}
 
 
-def history_page():
-    items = "".join(f'<li><small>{escape(row["stamp"])} · {escape(row["course"])} · {escape(row["mode"])}</small>'
+def history_page(params):
+    course, mode = (params.get(k, [""])[0] for k in ("course", "mode"))
+    groups = study.groups()
+    def select(key, values, current):
+        return f'<select name="{key}"><option value="">全部</option>' + "".join(
+            f'<option {"selected" if current == v else ""}>{escape(v)}</option>' for v in sorted(set(values))) + '</select>'
+    filters = ('<form class="actions"><label>课程'+select("course", (r["course"] for r in groups), course)
+               +'</label><label>学习方式'+select("mode", MODES.values(), mode)+'</label><button>筛选记录</button></form>')
+    items = ""
+    for r in groups:
+        if (course and r["course"] != course) or (mode and r["mode"] != mode):
+            continue
+        rows = study.recent(r["course"], r["mode"])
+        content = "".join(f'<li><small>{escape(row["stamp"])}</small>'
                     f'<h3>{escape(row["topic"])}</h3><p>{escape(row["answer"])}</p>'
-                    f'<div class="text">{escape(row["feedback"])}</div></li>' for row in study.recent())
-    return layout("学习历史", '<a href="/">返回学习台</a><p>最近 30 条完成记录，从新到旧排列。仅保存在本机。</p>'
-                  + (f'<ol>{items}</ol>' if items else "<article>还没有学习记录。完成第一次自测或复习后，在这里回看。</article>"))
+                    f'<div class="text">{escape(row["feedback"])}</div></li>' for row in rows)
+        items += (f'<details><summary>{escape(r["course"])} / {escape(r["mode"])} · {r["n"]} 条</summary>'
+                  f'<ol>{content}</ol></details>')
+    return layout("学习历史", '<p>按课程与方式归档。展开查看每组最近 30 条，跳过不计入完成记录。</p>'
+                  + filters + (items or "<article>当前筛选下没有记录。</article>"))
 
 
 def layout(title, content):
@@ -45,22 +82,45 @@ nav,form.actions{{display:flex;flex-wrap:wrap;gap:10px;margin:14px 0}}a{{color:#
 nav a[aria-current=true],button{{background:#195745;color:#fff}}article,section,li{{background:white;margin:13px 0;padding:20px;border-radius:12px;border:1px solid #c7d4ca}}
 label{{display:block;padding:9px;margin:6px 0;background:#eff5f0;border-radius:6px;cursor:pointer}}button{{font:inherit;padding:8px 18px;border:0;border-radius:8px;cursor:pointer}}
 fieldset{{border:0;padding:0}}legend{{font-weight:bold}}.text{{white-space:pre-wrap;overflow-wrap:anywhere}}small{{font-size:.86em}}ol{{padding:0;list-style:none}}</style>
-<main><header><small>个人学习空间 / 课程学习助手</small><h1>{title}</h1></header>{content}</main></html>"""
+<script>window.MathJax={{tex:{{inlineMath:[['\\\\(','\\\\)'],['$','$']],displayMath:[['\\\\[','\\\\]'],['$$','$$']],packages:['base','ams','newcommand']}},svg:{{fontCache:'local'}}}};</script>
+<script defer src="/mathjax.js"></script><style>body{{background:#f5f4ef;color:#193a37}}main{{max-width:1050px}}header{{background:#173d39;border-left:8px solid #e1aa59}}
+details{{background:white;padding:12px;border:1px solid #ccd9d0;border-radius:10px;margin:9px 0}}summary{{cursor:pointer;font-weight:650}}
+.desk{{display:grid;grid-template-columns:minmax(190px,1fr) minmax(0,2.6fr);gap:20px}}aside{{padding:16px;background:#eaf0e7;border-radius:12px;align-self:start}}
+aside a{{display:block;padding:5px}}a[aria-current=true]{{font-weight:bold}}.top{{border-bottom:1px solid #c7d4ca;padding-bottom:12px}}
+input:not([type=radio]),select{{display:block;width:100%;font:inherit;padding:8px;border:1px solid #9caea3;border-radius:6px;background:white}}
+.text,mjx-container[display=true]{{overflow-x:auto}}button:focus-visible,a:focus-visible{{outline:3px solid #bc7a24}}@media(max-width:700px){{.desk{{grid-template-columns:1fr}}main{{padding:12px}}}}</style>
+<main><header><small>课程学习助手 / 个人工作区</small><h1>{title}</h1></header>
+<nav class="top" aria-label="主导航"><a href="/">学习台</a><a href="/library">资料建课</a><a href="/history">学习历史</a></nav>{content}</main></html>"""
 
 
-def page(index, mode="quiz", result=None):
-    course, topic, question, options, correct, reason, example = CARDS[index]
-    nav = "".join(f'<a href="/?q={i}&amp;mode={mode}" aria-current="{str(i == index).lower()}">{escape(c[0])}</a>'
-                  for i, c in enumerate(CARDS))
+def page(index, mode, result, data):
+    chapter, card = data[index]
+    course, topic, question, options, correct, reason, example = card
+    first = {}
+    for i, (_, c) in data.items():
+        first.setdefault(c[0], i)
+    ids = [i for i, (_, c) in data.items() if c[0] == course]
+    eligible = [i for i in ids if mode != "quiz" or data[i][1][3]]
+    next_id = eligible[(eligible.index(index)+1) % len(eligible)]
+    def link(i):
+        target = "review" if mode == "quiz" and not data[i][1][3] else mode
+        return f'/?q={i}&amp;mode={target}'
+    nav = "".join(f'<a href="{link(i)}" aria-current="{str(name == course).lower()}">{escape(name)}</a>'
+                  for name, i in first.items())
+    outline = ""
+    for ch in dict.fromkeys(data[i][0] for i in ids):
+        links = "".join(f'<a href="{link(i)}" aria-current="{str(index == i).lower()}">{escape(data[i][1][1])}</a>'
+                        for i in ids if data[i][0] == ch)
+        outline += f'<details {"open" if ch == chapter else ""}><summary>{escape(ch)}</summary>{links}</details>'
     modes = "".join(f'<a href="/?q={index}&amp;mode={k}" aria-current="{str(k == mode).lower()}">{v}</a>'
-                    for k, v in MODES.items())
+                    for k, v in MODES.items() if k != "quiz" or options)
     fields = "".join(f'<label><input type="radio" name="a" value="{i}" required'
                      f'> {escape(text)}</label>'
                      for i, text in enumerate(options))
     if mode == "quiz":
         panel = f"<fieldset><legend>{escape(question)}</legend>{fields}</fieldset><button>核对并记录</button>"
     elif mode == "review":
-        panel = f"<p>{escape(reason)}</p><p>对照例子：{escape(example)}</p><button>标为已复习</button>"
+        panel = f'<p class="text">{escape(reason)}</p><details><summary>{"对照例子" if options else "模型与原文依据"}</summary><p class="text">{escape(example)}</p></details><button>标为已复习</button>'
     elif mode == "rag":
         panel = ('<label>教材问题<input style="width:100%;padding:10px" name="question" maxlength="160" required '
                  'placeholder="例如：向量的点积如何计算？"></label><p>仅从当前科目的资料检索；线性代数可使用已同步的开放教材。</p><button>查证并回答</button>')
@@ -69,27 +129,43 @@ def page(index, mode="quiz", result=None):
     feedback = (f'<section><small>本次反馈 · 已保存</small><h2>{escape(result["topic"])}</h2><p>{escape(result["answer"])}</p><div class="text">{escape(result["feedback"])}</div></section>'
                 if result else "")
     heading = "用课程资料核对一个问题" if mode == "rag" else topic
-    return layout("课后学习台", f'<p><a href="/history">查看学习历史</a></p><small>01 / 科目</small><nav>{nav}</nav>'
-                  f'<small>02 / 学习方式</small><nav>{modes}</nav><article><small>{course} · {MODES[mode]}</small><h2>{heading}</h2>'
-                  f'<form method="post" action="/?q={index}&amp;mode={mode}">{panel}</form></article>{feedback}')
+    skip = (f'<a href="{link(next_id)}">跳过，学习下一个</a>' if len(eligible) > 1 else
+            '<a href="/library">本课暂无下一项，去补充知识点</a>')
+    return layout("课后学习台", f'<small>当前课程 · 共 {len(ids)} 个知识点</small><nav>{nav}</nav><div class="desk"><aside><b>章节目录</b>{outline}</aside><div>'
+                  f'<small>选择学习方式</small><nav>{modes}</nav><article><small>{escape(course)} / {escape(chapter)} · {MODES[mode]}</small><h2>{escape(heading)}</h2>'
+                  f'<form method="post" action="/?q={index}&amp;mode={mode}">{panel}</form><p>{skip}</p></article>{feedback}</div></div>')
 
 
 def application(env, respond):
     status = "200 OK"
     try:
-        if env["PATH_INFO"] == "/history" and env["REQUEST_METHOD"] == "GET":
-            body = history_page()
+        params = parse_qs(env["QUERY_STRING"])
+        if (env["REQUEST_METHOD"] == "POST" and env.get("HTTP_ORIGIN")
+                and urlsplit(env["HTTP_ORIGIN"]).netloc != env.get("HTTP_HOST")):
+            status, body = "403 Forbidden", "请从本地学习台提交表单。"
+        elif env["PATH_INFO"] == "/mathjax.js" and env["REQUEST_METHOD"] == "GET":
+            asset = Path(__file__).parent / "vendor/mathjax/es5/tex-svg.js"
+            respond(status, [("Content-Type", "application/javascript"), ("Cache-Control", "public, max-age=86400")])
+            return [asset.read_bytes()]
+        elif env["PATH_INFO"] == "/library" and env["REQUEST_METHOD"] in ("GET", "POST"):
+            status, panel, location = library_ui.service(env, params, sorted({c[0] for _, c in catalog().values()}))
+            if location:
+                respond(status, [("Location", location)])
+                return [b""]
+            body = layout("资料建课", panel + '<p><a href="/library">重新选取资料</a></p>')
+        elif env["PATH_INFO"] == "/history" and env["REQUEST_METHOD"] == "GET":
+            body = history_page(params)
         elif env["PATH_INFO"] != "/":
             status, body = "404 Not Found", "页面不存在"
         elif env["REQUEST_METHOD"] not in {"GET", "POST"}:
             status, body = "405 Method Not Allowed", "仅支持 GET 和 POST"
         else:
-            params = parse_qs(env["QUERY_STRING"])
             index = int(params.get("q", ["0"])[0])
             mode = params.get("mode", ["quiz"])[0]
-            if not 0 <= index < len(CARDS) or mode not in MODES:
+            data = catalog()
+            if index not in data or mode not in MODES or (mode == "quiz" and not data[index][1][3]):
                 raise ValueError
-            course, topic, _, options, correct, reason, example = CARDS[index]
+            course, topic, _, options, correct, reason, example = data[index][1]
             if env["REQUEST_METHOD"] == "POST":
                 length = int(env.get("CONTENT_LENGTH") or 0)
                 if not 0 <= length <= 4096:
@@ -128,17 +204,19 @@ def application(env, respond):
             result = study.event(int(params["event"][0])) if "event" in params else None
             if result and (result["course"], result["mode"]) != (course, MODES[mode]):
                 raise ValueError
-            body = page(index, mode, result)
+            body = page(index, mode, result, data)
     except sqlite3.Error:
         status, body = "503 Service Unavailable", "学习记录暂时不可读写，请检查磁盘空间和 private 目录权限。"
-    except (ValueError, UnicodeError):
-        status, body = "400 Bad Request", '<html lang="zh-CN"><meta charset="utf-8"><p>题号或选项无效。</p><a href="/">返回自测</a></html>'
+    except (ValueError, UnicodeError) as exc:
+        detail = str(exc) if env["PATH_INFO"] == "/library" and not isinstance(exc, UnicodeError) else ""
+        status, body = "400 Bad Request", layout("输入无效", f'<p>{escape(detail or "请检查题号、选项或文件编码。")}</p>')
     data = body.encode("utf-8")
     respond(status, [("Content-Type", "text/html; charset=utf-8"), ("Content-Length", str(len(data)))])
     return [data]
 
 
 if __name__ == "__main__":
-    with make_server("127.0.0.1", 8765, application) as server:
-        print("课程学习助手：http://127.0.0.1:8765/  （Ctrl+C 停止）", flush=True)
+    port = int(os.environ.get("STUDY_PORT", "8765"))
+    with make_server("127.0.0.1", port, application) as server:
+        print(f"课程学习助手：http://127.0.0.1:{port}/  （Ctrl+C 停止）", flush=True)
         server.serve_forever()
