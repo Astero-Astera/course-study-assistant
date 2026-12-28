@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parent
-LIMIT = 16_000_000
+LIMIT = 32_000_000
 
 
 def document_text(ext, raw):

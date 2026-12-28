@@ -45,11 +45,58 @@ class Chapter(HTMLParser):
             self.main = self.in_p = False
 
 
+def read_web(url):
+    return subprocess.check_output(["curl", "-fsS", "--max-time", "15", "--max-filesize", "5000000", url], timeout=18).decode("utf-8")
+
+
+class Directory(HTMLParser):
+    """Collect only chapter links on the known textbook host."""
+    def __init__(self):
+        super().__init__()
+        self.links, self.path, self.label = {}, "", []
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "a":
+            path = dict(attrs).get("href", "").removeprefix("./")
+            self.path = path if re.fullmatch(r"chapter_[\w-]+/[\w-]+\.html", path) else ""
+            self.label = []
+
+    def handle_data(self, data):
+        if self.path:
+            self.label.append(data)
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self.path:
+            title = " ".join("".join(self.label).split())
+            if title:
+                self.links.setdefault(self.path, title)
+            self.path = ""
+
+
+def online_evidence(keyword, topic):
+    root = "https://zh.d2l.ai/"
+    parser = Directory()
+    parser.feed(read_web(root))
+    if not parser.links:
+        raise ValueError("教材目录不可读")
+    def score(item):
+        path, title = item
+        return (keyword.casefold() in title.casefold(), len(terms(keyword) & terms(title+" "+path)))
+    matches = sorted(parser.links.items(), key=score, reverse=True)
+    passages = []
+    for path, title in matches[:3]:
+        if not any(score((path, title))):
+            break
+        url = root + path
+        for i, text in enumerate(fetch(url), 1):
+            for j in range(0, len(text), 800):
+                passages.append((f"《动手学深度学习》· {title} · {url} · 段 {i} · 字符 {j+1}", text[j:j+800]))
+    return rank(passages, topic)
+
+
 def fetch(url):
-    # curl.exe uses Windows' network stack. No URL is accepted from the browser.
-    data = subprocess.check_output(["curl", "-fsSL", "--max-time", "35", "--max-filesize", "5000000", url], timeout=40)
     parser = Chapter()
-    parser.feed(data.decode("utf-8"))
+    parser.feed(read_web(url))
     if not parser.paragraphs:
         raise ValueError("未找到正文段落，保留原索引")
     return parser.paragraphs

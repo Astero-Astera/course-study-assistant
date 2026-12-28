@@ -148,11 +148,11 @@ def application(env, respond):
             respond(status, [("Content-Type", "application/javascript"), ("Cache-Control", "public, max-age=86400")])
             return [asset.read_bytes()]
         elif env["PATH_INFO"] == "/library" and env["REQUEST_METHOD"] in ("GET", "POST"):
-            status, panel, location = library_ui.service(env, params, sorted({c[0] for _, c in catalog().values()}))
+            status, panel, location = library_ui.service(env, params, sorted({c[0] for _, c in catalog().values()}), {c[0] for c in CARDS})
             if location:
                 respond(status, [("Location", location)])
                 return [b""]
-            body = layout("资料建课", panel + '<p><a href="/library">重新选取资料</a></p>')
+            body = layout("资料建课", panel)
         elif env["PATH_INFO"] == "/history" and env["REQUEST_METHOD"] == "GET":
             body = history_page(params)
         elif env["PATH_INFO"] != "/":

@@ -52,7 +52,15 @@ def draft(course, chapter, topic, evidence):
 
 def lesson(number):
     with closing(connect()) as conn:
-        return conn.execute("SELECT * FROM lessons WHERE id=?", (number,)).fetchone()
+        return conn.execute("SELECT * FROM lessons WHERE id=? AND course<>''", (number,)).fetchone()
+
+
+def remove_course(course):
+    with closing(connect()) as conn, conn:
+        conn.execute("DELETE FROM lora_previews WHERE lesson_id IN (SELECT id FROM lessons WHERE course=?)", (course,))
+        # Keep empty id slots: a stale draft link must never refer to a newly created lesson.
+        conn.execute("""UPDATE lessons SET course='', chapter='', topic='', evidence='[]',
+                     summary=NULL, model=NULL WHERE course=?""", (course,))
 
 
 def lora_draft(course, chapter, topic, summary, model):

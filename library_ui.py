@@ -18,10 +18,10 @@ import local_tools
 def book_text(filename, raw):
     if filename.lower().endswith((".pdf", ".djvu", ".djv")):
         if len(raw) > local_tools.LIMIT:
-            raise ValueError("PDF / DjVu 单个文件上限为 16 MB。")
+            raise ValueError("PDF / DjVu 单个文件上限为 32 MB。")
         return local_tools.document_text(".pdf" if filename.lower().endswith(".pdf") else ".djvu", raw)
-    if len(raw) > 2_000_000:
-        raise ValueError("单个文件上限为 2 MB。")
+    if len(raw) > 4_000_000:
+        raise ValueError("TXT、Markdown、DOCX 单个文件上限为 4 MB。")
     if filename.lower().endswith((".txt", ".md")):
         return raw.decode("utf-8-sig")
     if not filename.lower().endswith(".docx"):
@@ -59,36 +59,66 @@ def form_data(env):
         if name == "upload" and part.get_filename():
             filename = re.split(r"[/\\]", part.get_filename())[-1]
             fields.update(filename=filename, text=book_text(filename, raw))
-        elif name in {"course", "chapter", "topic", "source", "confirm", "edited"}:
+        elif name in {"course", "course_kind", "existing", "chapter", "topic", "source", "keyword", "confirm", "edited"}:
             fields[name] = raw.decode("utf-8").strip()
     return fields
 
 
-def form(courses):
-    options = "".join(f'<option value="{h(c)}"></option>' for c in courses)
+def form(courses, protected=()):
+    options = "".join(f'<option>{h(c)}</option>' for c in courses)
+    removable = "".join(f'<option>{h(c)}</option>' for c in courses if c not in protected)
+    removal = (f'<form method="post"><label>要删除的自建课程<select name="target" required><option value="">请选择</option>{removable}</select></label>'
+               '<label>再次输入完整课程名确认<input name="repeat" required autocomplete="off"></label>'
+               '<button name="action" value="delete">永久删除所选课程内容</button></form>' if removable else '<p>暂无已发布的自建课程可删除。</p>')
     sources = "".join(f'<option value="{k}">{h(title)}</option>'
                       for k, (title, _) in materials.SOURCES.items())
     return f"""<article><small>资料 → 证据 → 知识点</small><h2>从资料创建学习内容</h2>
 <p>选择已有课程名称即可补充内容；输入新名称即可建课。RAG 先核对原文，LoRA 则先预览训练后模型生成的课程卡。</p>
 <form method="post" enctype="multipart/form-data">
-<label>课程名称<input name="course" list="courses" maxlength="60" required placeholder="已有课程或新课程"></label>
-<datalist id="courses">{options}</datalist>
-<label>章节<input name="chapter" maxlength="80" required placeholder="例如：第二章 向量"></label>
+<label>课程操作<select name="course_kind" onchange="toggleFields(this.form)"><option value="existing">补充已有课程</option><option value="new">建立新课程</option></select></label>
+<label id="existing-course">已有课程<select name="existing" required><option value="">请选择课程</option>{options}</select></label>
+<label id="new-course" hidden>新课程名称<input name="course" maxlength="60" disabled placeholder="例如：数学分析"></label>
+<label>章节名称<input name="chapter" maxlength="80" required placeholder="例如：第二章 向量"><small>这是课程目录中的分组。相同章节名下可以添加多个知识点，每次发布一个。</small></label>
 <label>知识点 / 检索词<input name="topic" maxlength="120" required placeholder="例如：点积"></label>
-<label>建课方式与资料<select name="source" onchange="this.form.upload.disabled=this.value!=='local'"><option value="local">RAG · 本地文件</option>{sources}
+<label>建课方式与资料<select name="source" onchange="toggleFields(this.form)"><option value="local">RAG · 本地文件</option>
+<option value="online">RAG · 在线搜索开放教材目录</option><optgroup label="指定教材章节：《动手学深度学习》">{sources}</optgroup>
 <option value="lora">LoRA · 已微调的课程模型（无需文件）</option></select></label>
-<label>本地课本或笔记<input type="file" name="upload" accept=".txt,.md,.docx,.pdf,.djvu,.djv"></label>
-<small>TXT、Markdown、DOCX 上限 2 MB；PDF、DjVu 上限 16 MB，须有文本层。在线章节来自《动手学深度学习》。仅使用授权资料。
+<div id="local-book"><label>本地课本或笔记<input type="file" name="upload" required accept=".txt,.md,.docx,.pdf,.djvu,.djv"></label>
+<button type="button" onclick="this.form.upload.click()">重新选取资料</button> <small>只替换文件，保留上面填写的内容。</small></div>
+<label id="web-key" hidden>在线目录关键词<input name="keyword" maxlength="80" disabled placeholder="例如：线性回归"><small>搜索《动手学深度学习》中文目录，读取最多三节，再按知识点检索原文。</small></label>
+<small>TXT、Markdown、DOCX 上限 4 MB；PDF、DjVu 上限 32 MB，须有文本层。在线章节来自《动手学深度学习》。仅使用授权资料。
 <br>LoRA 路径根据课程名和知识点生成，不读取附件、不做检索，不代表有教材原文支持。</small>
-<p><button>准备预览</button></p></form></article>"""
+<p><button>准备预览</button></p></form></article>
+<details><summary>删除一门自建课程</summary><p>移除该课程所有知识点、原文片段和草稿，不可撤销。学习历史保留；内置示例课程受保护。</p>{removal}</details>
+<style>[hidden]{{display:none!important}}</style>
+<script>function toggleFields(f) {{
+ for(const [id,key,on] of [['existing-course','existing',f.course_kind.value==='existing'],['new-course','course',f.course_kind.value==='new'],['web-key','keyword',f.source.value==='online'],['local-book','upload',f.source.value==='local']]) {{
+ document.getElementById(id).hidden=!on; f.elements[key].disabled=!on; f.elements[key].required=on;
+ }} }}</script>"""
 
 
-def service(env, params, courses):
+def service(env, params, courses, protected=()):
     if env["REQUEST_METHOD"] == "GET" and "draft" not in params:
-        return "200 OK", form(courses), None
+        notice = "<p role='status'>课程内容已删除，学习历史已保留。</p>" if "deleted" in params else ""
+        return "200 OK", notice + form(courses, protected), None
     if env["REQUEST_METHOD"] == "POST" and "draft" not in params:
         fields = form_data(env)
+        if fields.get("action") == "delete":
+            target = fields.get("target", "")
+            if not target or target not in courses or target in protected or target != fields.get("repeat", "").strip():
+                raise ValueError("未删除：请选择自建课程并输入完全相同的课程名。")
+            study.remove_course(target)
+            return "303 See Other", "", "/library?deleted=1"
         course, chapter, topic = (fields.get(k, "").strip() for k in ("course", "chapter", "topic"))
+        kind = fields.get("course_kind")
+        if kind == "existing":
+            course = fields.get("existing", "")
+            if course not in courses:
+                raise ValueError("所选课程不存在，请刷新课程目录。")
+        elif kind == "new" and course in courses:
+            raise ValueError("该课程名已存在，请选择「补充已有课程」。")
+        elif kind not in {None, "new"}:
+            raise ValueError("未知课程操作。")
         if not (0 < len(course) <= 60 and 0 < len(chapter) <= 80 and 0 < len(topic) <= 120):
             raise ValueError("请填写课程、章节和知识点名称。")
         key = fields.get("source", "")
@@ -101,6 +131,17 @@ def service(env, params, courses):
                 return "503 Service Unavailable", f"<article>{h(str(exc))}</article>", None
             number = study.lora_draft(course, chapter, topic, summary, model)
             return "303 See Other", "", f"/library?draft={number}"
+        if key == "online":
+            keyword = fields.get("keyword", "").strip()
+            if not 0 < len(keyword) <= 80:
+                raise ValueError("请填写在线目录关键词。")
+            try:
+                evidence = materials.online_evidence(keyword, topic)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return "503 Service Unavailable", "<article>在线教材暂时不可读；未建课。请稍后重试或使用本地资料。</article>", None
+            if not evidence:
+                return "200 OK", "<article>没有命中在线资料，未建课。请调整目录关键词或知识点名称。</article>", None
+            return "303 See Other", "", f"/library?draft={study.draft(course, chapter, topic, evidence)}"
         if key == "local":
             if not fields.get("filename"):
                 raise ValueError("请先选择本地课本文件。")
