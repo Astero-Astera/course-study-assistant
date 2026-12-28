@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from urllib.parse import urlencode
 import study
 
 PRIVATE = Path(__file__).resolve().parent / "private"
@@ -26,7 +27,7 @@ class Chapter(HTMLParser):
         self.paragraphs = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "main":
+        if tag == "main" or dict(attrs).get("role") == "main":
             self.main = True
         if self.main and tag == "p":
             self.in_p, self.parts = True, []
@@ -51,14 +52,16 @@ def read_web(url):
 
 class Directory(HTMLParser):
     """Collect only chapter links on the known textbook host."""
-    def __init__(self):
+    def __init__(self, python=False):
         super().__init__()
+        self.python = python
         self.links, self.path, self.label = {}, "", []
 
     def handle_starttag(self, tag, attrs):
         if tag == "a":
             path = dict(attrs).get("href", "").removeprefix("./")
-            self.path = path if re.fullmatch(r"chapter_[\w-]+/[\w-]+\.html", path) else ""
+            pattern = r"[\w-]+\.html(?:#[\w-]+)?" if self.python else r"chapter_[\w-]+/[\w-]+\.html"
+            self.path = path if re.fullmatch(pattern, path) else ""
             self.label = []
 
     def handle_data(self, data):
@@ -73,10 +76,26 @@ class Directory(HTMLParser):
             self.path = ""
 
 
-def online_evidence(keyword, topic):
-    root = "https://zh.d2l.ai/"
-    parser = Directory()
-    parser.feed(read_web(root))
+def online_evidence(keyword, topic, source="online"):
+    if source == "wikibooks":
+        api = "https://zh.wikibooks.org/w/api.php?"
+        params = dict(action="query",format="json",formatversion=2,generator="search",gsrsearch=keyword,
+                      gsrlimit=3,gsrnamespace=0,prop="extracts",explaintext=1,exchars=4500,exlimit=3)
+        result = json.loads(read_web(api+urlencode(params)))
+        if "error" in result:
+            raise ValueError("教材搜索接口不可用")
+        passages = []
+        for page in result.get("query",{}).get("pages",[]):
+            text = page.get("extract","")
+            url = f"https://zh.wikibooks.org/?curid={int(page['pageid'])}"
+            passages.extend((f"维基教科书 · {page['title']} · {url} · 字符 {j+1}", text[j:j+800])
+                            for j in range(0,len(text),800))
+        return rank(passages, topic)
+    python = source == "pydocs"
+    root = "https://docs.python.org/zh-cn/3/tutorial/" if python else "https://zh.d2l.ai/"
+    book = "Python 官方教程" if python else "动手学深度学习"
+    parser = Directory(python)
+    parser.feed(read_web(root+("index.html" if python else "")))
     if not parser.links:
         raise ValueError("教材目录不可读")
     def score(item):
@@ -84,13 +103,19 @@ def online_evidence(keyword, topic):
         return (keyword.casefold() in title.casefold(), len(terms(keyword) & terms(title+" "+path)))
     matches = sorted(parser.links.items(), key=score, reverse=True)
     passages = []
-    for path, title in matches[:3]:
+    seen = set()
+    for path, title in matches:
         if not any(score((path, title))):
             break
-        url = root + path
+        url = root + path.split("#")[0]
+        if url in seen:
+            continue
+        seen.add(url)
         for i, text in enumerate(fetch(url), 1):
             for j in range(0, len(text), 800):
-                passages.append((f"《动手学深度学习》· {title} · {url} · 段 {i} · 字符 {j+1}", text[j:j+800]))
+                passages.append((f"《{book}》· {title} · {url} · 段 {i} · 字符 {j+1}", text[j:j+800]))
+        if len(seen) == 3:
+            break
     return rank(passages, topic)
 
 

@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 import sqlite3
 from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, build_opener
+from urllib.parse import urlsplit
 
 DB = Path(__file__).resolve().parent / "private" / "study.sqlite3"
 MODEL = os.environ.get("STUDY_MODEL", "qwen2.5:0.5b")
@@ -55,12 +57,30 @@ def lesson(number):
         return conn.execute("SELECT * FROM lessons WHERE id=? AND course<>''", (number,)).fetchone()
 
 
-def remove_course(course):
+def remove_course(course, chapter=None, number=None):
+    where = "course=? AND course<>''"
+    values = [course]
+    for column, value in (("chapter", chapter), ("id", number)):
+        if value is not None:
+            where += f" AND {column}=?"
+            values.append(value)
     with closing(connect()) as conn, conn:
-        conn.execute("DELETE FROM lora_previews WHERE lesson_id IN (SELECT id FROM lessons WHERE course=?)", (course,))
+        conn.execute(f"DELETE FROM lora_previews WHERE lesson_id IN (SELECT id FROM lessons WHERE {where})", values)
         # Keep empty id slots: a stale draft link must never refer to a newly created lesson.
-        conn.execute("""UPDATE lessons SET course='', chapter='', topic='', evidence='[]',
-                     summary=NULL, model=NULL WHERE course=?""", (course,))
+        conn.execute(f"""UPDATE lessons SET course='', chapter='', topic='', evidence='[]',
+                     summary=NULL, model=NULL WHERE {where}""", values)
+
+
+def save_book(course, units):
+    with closing(connect()) as conn, conn:
+        if conn.execute("SELECT 1 FROM lessons WHERE course=? AND summary IS NOT NULL", (course,)).fetchone():
+            raise ValueError("课程已存在。请使用新名称，避免重复导入。")
+        first = None
+        for chapter, topic, text, evidence in units:
+            row = conn.execute("INSERT INTO lessons(course,chapter,topic,evidence,summary,model) VALUES(?,?,?,?,?,?)",
+                               (course,chapter,topic,json.dumps(evidence,ensure_ascii=False),text,"本机整书分章 · 原文阅读卡"))
+            first = first or row.lastrowid
+        return first
 
 
 def lora_draft(course, chapter, topic, summary, model):
@@ -92,7 +112,12 @@ def event(number):
         return conn.execute("SELECT * FROM events WHERE id=?", (number,)).fetchone()
 
 
-def generate(course, topic, evidence=None):
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def generate(course, topic, evidence=None, provider="local"):
     prompt = f"请用中文为《{course}》中的“{topic}”写复习卡。给出定义、成立条件和一个反例。不要虚构出处。"
     if evidence:
         passages = "\n".join(f"[{i}] {text}" for i, (_, text) in enumerate(evidence, 1))
@@ -101,6 +126,23 @@ def generate(course, topic, evidence=None):
     data = {"model": MODEL, "stream": False, "options": {"temperature": 0, "num_ctx": 4096, "num_predict": 512},
             "messages": [{"role": "system", "content": r"所有数学变量和公式使用 LaTeX，行内用 \( ... \)，独立公式用 \[ ... \]。程序代码不使用数学定界符。"},
                          {"role": "user", "content": prompt}]}
+    if provider == "api":
+        endpoint = os.environ.get("STUDY_API_BASE", "https://api.openai.com/v1").rstrip("/")
+        model, key = os.environ.get("STUDY_API_MODEL"), os.environ.get("STUDY_API_KEY")
+        parsed = urlsplit(endpoint)
+        if not model or not key or parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query or parsed.fragment:
+            raise ValueError("请配置 HTTPS API 地址、模型和密钥。")
+        req = Request(endpoint+"/chat/completions", json.dumps({"model":model,"messages":data["messages"]}).encode(),
+                      headers={"Content-Type":"application/json","Authorization":"Bearer "+key})
+        with build_opener(NoRedirect()).open(req,timeout=90) as response:
+            result = json.loads(response.read(2_000_000))
+        choices = result.get("choices") or []
+        text = choices[0]["message"]["content"].strip() if choices else ""
+        if not text:
+            raise ValueError("API 未返回正文")
+        return text, f"云端 API · {result.get('model') or model} · token：{(result.get('usage') or {}).get('total_tokens','未知')}"
+    if provider != "local":
+        raise ValueError("未知模型来源")
     req = Request("http://127.0.0.1:11434/api/chat", json.dumps(data).encode(),
                   headers={"Content-Type": "application/json"})
     with urlopen(req, timeout=90) as response:

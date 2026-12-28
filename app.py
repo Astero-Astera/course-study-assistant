@@ -10,6 +10,7 @@ import sqlite3
 import study
 from materials import retrieve
 import library_ui
+from model_ui import GUIDE, chooser, info
 
 
 # AI-authored teaching examples, not a held-out evaluation set.
@@ -89,6 +90,7 @@ details{{background:white;padding:12px;border:1px solid #ccd9d0;border-radius:10
 aside a{{display:block;padding:5px}}a[aria-current=true]{{font-weight:bold}}.top{{border-bottom:1px solid #c7d4ca;padding-bottom:12px}}
 input:not([type=radio]),select{{display:block;width:100%;font:inherit;padding:8px;border:1px solid #9caea3;border-radius:6px;background:white}}
 .text,mjx-container[display=true]{{overflow-x:auto}}button:focus-visible,a:focus-visible{{outline:3px solid #bc7a24}}@media(max-width:700px){{.desk{{grid-template-columns:1fr}}main{{padding:12px}}}}</style>
+<style>.help{{position:relative;display:inline-block;color:#185949;font-weight:bold;cursor:help}}.help span{{display:none;position:absolute;left:0;bottom:100%;min-width:12em;max-width:18em;padding:8px;background:#193a37;color:white;border-radius:6px;z-index:3;font-size:.85em;font-weight:normal}}.help:hover span,.help:focus span{{display:block}}</style>
 <main><header><small>课程学习助手 / 个人工作区</small><h1>{title}</h1></header>
 <nav class="top" aria-label="主导航"><a href="/">学习台</a><a href="/library">资料建课</a><a href="/history">学习历史</a></nav>{content}</main></html>"""
 
@@ -125,13 +127,15 @@ def page(index, mode, result, data):
         panel = ('<label>教材问题<input style="width:100%;padding:10px" name="question" maxlength="160" required '
                  'placeholder="例如：向量的点积如何计算？"></label><p>仅从当前科目的资料检索；线性代数可使用已同步的开放教材。</p><button>查证并回答</button>')
     else:
-        panel = f"<p>用本机 {study.MODEL} 生成概念、条件和反例。这是无检索基线，不读取教材；请核验生成内容。</p><button>生成并记录</button>"
+        panel = "<p>根据知识点生成概念、条件和反例。不读取教材，请核验生成内容。</p><button>生成并记录</button>"
+    if mode in ("rag","model"):
+        panel = chooser() + panel
     feedback = (f'<section><small>本次反馈 · 已保存</small><h2>{escape(result["topic"])}</h2><p>{escape(result["answer"])}</p><div class="text">{escape(result["feedback"])}</div></section>'
                 if result else "")
     heading = "用课程资料核对一个问题" if mode == "rag" else topic
     skip = (f'<a href="{link(next_id)}">跳过，学习下一个</a>' if len(eligible) > 1 else
             '<a href="/library">本课暂无下一项，去补充知识点</a>')
-    return layout("课后学习台", f'<small>当前课程 · 共 {len(ids)} 个知识点</small><nav>{nav}</nav><div class="desk"><aside><b>章节目录</b>{outline}</aside><div>'
+    return layout("课后学习台", GUIDE + f'<small>当前课程 · 共 {len(ids)} 个知识点</small><nav>{nav}</nav><div class="desk"><aside><b>章节目录 {info("选择章节可以展开知识点；跳过不会记为完成。")}</b>{outline}</aside><div>'
                   f'<small>选择学习方式</small><nav>{modes}</nav><article><small>{escape(course)} / {escape(chapter)} · {MODES[mode]}</small><h2>{escape(heading)}</h2>'
                   f'<form method="post" action="/?q={index}&amp;mode={mode}">{panel}</form><p>{skip}</p></article>{feedback}</div></div>')
 
@@ -191,10 +195,10 @@ def application(env, respond):
                             respond("200 OK", [("Content-Type", "text/html; charset=utf-8")])
                             return [layout("资料不足", f'<p>未命中当前科目的资料。请换关键词或按 README 导入对应科目的资料。</p><a href="/?q={index}&amp;mode=rag">重新提问</a>').encode()]
                     try:
-                        feedback, answer = study.generate(course, topic, evidence)
+                        feedback, answer = study.generate(course, topic, evidence, form.get("provider",["local"])[0])
                     except (OSError, ValueError, KeyError, AttributeError, TypeError):
                         respond("503 Service Unavailable", [("Content-Type", "text/html; charset=utf-8")])
-                        return [layout("未生成复习卡", f'<p>请检查本机 Ollama 是否已启动，且已下载 {study.MODEL}。本次未写入历史。</p><a href="/?q={index}&amp;mode={mode}">返回重试</a>').encode()]
+                        return [layout("未生成复习卡", f'<p>请核对所选服务：本地需启动 Ollama 并下载模型；API 需有效地址、模型、密钥、网络和额度。本次未写入历史。</p><a href="/?q={index}&amp;mode={mode}">返回重试</a>').encode()]
                     if evidence:
                         feedback += "\n\n检索依据（请核对回答是否受其支持）：\n" + "\n".join(
                             f"[{i}] {source}\n{text}" for i, (source, text) in enumerate(evidence, 1))
